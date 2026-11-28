@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Clipping gratuit</title>
+<style>
+  body{font-family:system-ui,sans-serif;max-width:640px;margin:auto;padding:16px;background:#f5f5f7}
+  h1{font-size:1.4rem}
+  button{padding:10px 16px;border:0;border-radius:8px;background:#2563eb;color:#fff;font-size:1rem;margin:6px 0;cursor:pointer}
+  button:disabled{background:#999}
+  select,input{font-size:1rem;margin:6px 0}
+  .clip{background:#fff;border-radius:10px;padding:12px;margin:10px 0;box-shadow:0 1px 3px #0002}
+  .clip small{color:#555}
+  .clip p{direction:auto;text-align:start}
+  #status{min-height:1.5em;color:#333}
+</style>
+</head>
+<body>
+<h1>✂️ Clipping gratuit</h1>
+
+<input type="file" id="file" accept="audio/*,video/*"><br>
+<label>اللغة:
+  <select id="lang">
+    <option value="french">Français</option>
+    <option value="english">English</option>
+    <option value="arabic">العربية</option>
+  </select>
+</label><br>
+<button id="go">ابدا</button>
+<p id="status"></p>
+<div id="results"></div>
+
+<script type="module">
+import { pipeline } from "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3";
+
+const $ = id => document.getElementById(id);
+let asr = null;
+
+const ts = t => {
+  const h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60);
+  const s = (t % 60).toFixed(3).padStart(6, "0");
+  return `${String(h).padStart(2,"0")}:${String(m).padStart(2,"0")}:${s.replace(".", ",")}`;
+};
+
+async function loadModel() {
+  if (!asr) {
+    $("status").textContent = "كنحمّل النموذج (أول مرة فقط، ممكن يدوم شوية)...";
+    asr = await pipeline("automatic-speech-recognition", "Xenova/whisper-tiny");
+  }
+  return asr;
+}
+
+async function decode(file) {
+  const ctx = new AudioContext({ sampleRate: 16000 });
+  const buf = await ctx.decodeAudioData(await file.arrayBuffer());
+  await ctx.close();
+  return buf.getChannelData(0);
+}
+
+// تجميع المقاطع الصغيرة لمقاطع تقريباً بطول محدد
+function group(chunks, maxLen = 60) {
+  const clips = [];
+  let cur = null;
+  for (const c of chunks) {
+    const start = c.timestamp[0];
+    const end = c.timestamp[1] ?? start + 2;
+    if (!cur || end - cur.start > maxLen) {
+      if (cur) clips.push(cur);
+      cur = { start, end, text: "" };
+    }
+    cur.end = end;
+    cur.text += c.text;
+  }
+  if (cur) clips.push(cur);
+  return clips;
+}
+
+function toWav(samples, rate = 16000) {
+  const buf = new ArrayBuffer(44 + samples.length * 2);
+  const v = new DataView(buf);
+  const w = (o, s) => [...s].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+  w(0, "RIFF"); v.setUint32(4, 36 + samples.length * 2, true); w(8, "WAVE");
+  w(12, "fmt "); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true);
+  v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  w(36, "data"); v.setUint32(40, samples.length * 2, true);
+  for (let i = 0; i < samples.length; i++) {
+    const s = Math.max(-1, Math.min(1, samples[i]));
+    v.setInt16(44 + i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+  }
+  return new Blob([buf], { type: "audio/wav" });
+}
+
+function download(blob, name) {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  a.click();
+}
+
+function render(clips, samples, srt) {
+  const box = $("results");
+  box.innerHTML = "";
+
+  const srtBtn = document.createElement("button");
+  srtBtn.textContent = "⬇️ تحميل الترجمة (SRT)";
+  srtBtn.onclick = () => download(new Blob([srt], { type: "text/plain" }), "sous-titres.srt");
+  box.append(srtBtn);
+
+  clips.forEach((c, i) => {
+    const div = document.createElement("div");
+    div.className = "clip";
+
+    const title = document.createElement("b");
+    title.textContent = `مقطع ${i + 1}`;
+    const time = document.createElement("small");
+    time.textContent = `  ${ts(c.start)} → ${ts(c.end)}`;
+    const p = document.createElement("p");
+    p.textContent = c.text.trim();
+
+    const wav = toWav(samples.subarray(Math.floor(c.start * 16000), Math.floor(c.end * 16000)));
+    const audio = document.createElement("audio");
+    audio.controls = true;
+    audio.src = URL.createObjectURL(wav);
+
+    const btn = document.createElement("button");
+    btn.textContent = "⬇️ تحميل الصوت";
+    btn.onclick = () => download(wav, `clip-${i + 1}.wav`);
+
+    div.append(title, time, p, audio, document.createElement("br"), btn);
+    box.append(div);
+  });
+}
+
+$("go").onclick = async () => {
+  const file = $("file").files[0];
+  if (!file) { $("status").textContent = "اختار ملف الأول"; return; }
+
+  $("go").disabled = true;
+  $("results").innerHTML = "";
+  try {
+    const model = await loadModel();
+    $("status").textContent = "كنفتح الملف...";
+    const samples = await decode(file);
+
+    $("status").textContent = "كنفرغ الكلام لنص (هادشي كيدوم شوية)...";
+    const out = await model(samples, {
+      language: $("lang").value,
+      task: "transcribe",
+      return_timestamps: true,
+      chunk_length_s: 30,
+      stride_length_s: 5,
+    });
+
+    const clips = group(out.chunks);
+    const srt = clips.map((c, i) =>
+      `${i + 1}\n${ts(c.start)} --> ${ts(c.end)}\n${c.text.trim()}\n`).join("\n");
+
+    render(clips, samples, srt);
+    $("status").textContent = `تم: ${clips.length} مقطع`;
+  } catch (e) {
+    $("status").textContent = "وقع مشكل: " + e.message;
+  }
+  $("go").disabled = false;
+};
+</script>
+</body>
+</html>
